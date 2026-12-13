@@ -192,7 +192,7 @@ class _NonBlockingLineConn:
 class MpdClient:
     """Non-blocking dual-socket MPD client with reconnect and state cache."""
 
-    IDLE_CMD = "idle player playlist options"
+    IDLE_CMD = "idle player playlist options stored_playlist"
 
     def __init__(self, on_change=None):
         self.host = ""
@@ -224,6 +224,7 @@ class MpdClient:
                 "title": "",
                 "artist": "",
                 "album": "",
+                "name": "",
                 "file": "",
                 "display_title": "",
             },
@@ -231,12 +232,15 @@ class MpdClient:
             "total": 0.0,
             "song_pos": -1,
             "random": False,
+            "error": "",
             "updated_ms": _now_ms(),
         }
         self.queue = []           # list of {"pos": int, "song": dict}
         self.queue_files = set()
         self.library_path = ""
         self.library_entries = []  # list of {"name", "path", "is_dir", "song"}
+        self.radio_stations = []   # list of {"name", "playlist_name", "url"}
+        self._radio_gen = 0
         self._status_cache = {}
 
     def configure(self, host, port=6600):
@@ -426,6 +430,8 @@ class MpdClient:
         if "playlist" in subsystems:
             self.refresh_queue()
             self.refresh_player()
+        if "stored_playlist" in subsystems:
+            self.refresh_radio_stations()
 
     # ── High-level queries ───────────────────────────────────────────────────
 
@@ -433,6 +439,7 @@ class MpdClient:
         self.refresh_player()
         self.refresh_queue()
         self.browse(self.library_path)
+        self.refresh_radio_stations()
 
     def refresh_player(self):
         def on_status(pairs, err):
@@ -462,6 +469,7 @@ class MpdClient:
                 "total": proto.parse_duration(st.get("duration")),
                 "song_pos": song_pos,
                 "random": st.get("random") == "1",
+                "error": st.get("error", ""),
                 "updated_ms": _now_ms(),
             }
             self._notify("player")
@@ -528,6 +536,67 @@ class MpdClient:
         idx = self.library_path.rfind("/")
         parent = self.library_path[:idx] if idx >= 0 else ""
         self.browse(parent)
+
+    def refresh_radio_stations(self):
+        """Fetch read-only radio stations from MPD stored playlists ('radio: <Name>')."""
+        self._radio_gen += 1
+        gen = self._radio_gen
+        prefix = proto.RADIO_PLAYLIST_PREFIX
+
+        def on_playlists(pairs, err):
+            if gen != self._radio_gen or err or pairs is None:
+                return
+            stations = []
+            for k, v in pairs:
+                if k == "playlist" and v.startswith(prefix):
+                    display_name = v[len(prefix):]
+                    if display_name:
+                        stations.append({
+                            "name": display_name,
+                            "playlist_name": v,
+                            "url": "",
+                        })
+            stations.sort(key=lambda s: s["name"].lower())
+            if not stations:
+                self.radio_stations = []
+                self._notify("radio")
+                return
+
+            pending = [len(stations)]
+
+            def make_cb(station):
+                def on_contents(c_pairs, c_err):
+                    if gen != self._radio_gen:
+                        return
+                    if not c_err and c_pairs:
+                        station["url"] = proto.first_value(c_pairs, "file", "")
+                    pending[0] -= 1
+                    if pending[0] <= 0:
+                        self.radio_stations = stations
+                        self._notify("radio")
+                return on_contents
+
+            for st in stations:
+                self.enqueue_command(
+                    proto.build_command("listplaylist", st["playlist_name"]),
+                    make_cb(st),
+                )
+
+        self.enqueue_command("listplaylists", on_playlists)
+
+    def play_radio_station(self, playlist_name):
+        """Clear the queue, load the stored radio playlist, and start playback at 0."""
+        self.enqueue_command("clear")
+        self.enqueue_command(proto.build_command("load", playlist_name))
+        self.enqueue_command(proto.build_command("play", 0))
+
+    def station_name_for_url(self, url):
+        if not url:
+            return ""
+        for st in self.radio_stations:
+            if st["url"] == url:
+                return st["name"]
+        return ""
 
     # ── Playback & queue mutations ───────────────────────────────────────────
 

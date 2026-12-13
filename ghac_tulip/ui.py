@@ -78,9 +78,10 @@ class GhacTulipApp:
         self.active_tab = "settings" if (not self.cfg["mpd_host"] and not self.cfg["snapcast_host"]) else "volume"
         self.queue_page = 0
         self.lib_page = 0
+        self.radio_page = 0
 
         # Dirty flags set by client callbacks, consumed on timer tick
-        self._dirty = {"connection": True, "player": True, "queue": True, "library": True, "clients": True}
+        self._dirty = {"connection": True, "player": True, "queue": True, "library": True, "radio": True, "clients": True}
         self._last_tick_sec = -1
         self._slider_drag_id = None
         self._slider_last_send_ms = 0
@@ -113,6 +114,8 @@ class GhacTulipApp:
         self._dirty[kind] = True
         if kind == "queue":
             self._dirty["library"] = True  # update checkmarks
+        elif kind == "radio":
+            self._dirty["player"] = True  # resolve station name in now playing
 
     def _on_snap_change(self, kind):
         self._dirty[kind] = True
@@ -139,17 +142,18 @@ class GhacTulipApp:
             ("volume", lv.SYMBOL.VOLUME_MAX + " Volume"),
             ("queue", lv.SYMBOL.AUDIO + " Queue"),
             ("library", lv.SYMBOL.DIRECTORY + " Library"),
+            ("radio", lv.SYMBOL.WIFI + " Radio"),
             ("settings", lv.SYMBOL.SETTINGS + " Settings"),
         ]
-        tx = 102
+        tx = 96
         for key, label in tabs:
             btn, lbl = _make_btn(
-                self.top_bar, label, tx, 11, 164, 58,
-                t["surface"], t["foreground"], lv.font_montserrat_24,
+                self.top_bar, label, tx, 11, 134, 58,
+                t["surface"], t["foreground"], lv.font_montserrat_18,
                 cb=lambda e, k=key: self._select_tab(k), radius=10,
             )
             self.tab_buttons[key] = (btn, lbl)
-            tx += 172
+            tx += 140
 
         # Connection status badges (keep right ~110px clear for Tulip taskbar)
         self.lbl_mpd_dot = _make_label(self.top_bar, "MPD", 796, 14, t["secondary"], lv.font_montserrat_18)
@@ -158,7 +162,7 @@ class GhacTulipApp:
 
         # Content panels
         self.panels = {}
-        for key in ("volume", "queue", "library", "settings"):
+        for key in ("volume", "queue", "library", "radio", "settings"):
             p = lv.obj(self.root)
             p.set_pos(0, CONTENT_Y)
             p.set_size(SCREEN_W, CONTENT_H)
@@ -169,6 +173,7 @@ class GhacTulipApp:
         self._build_volume_panel(self.panels["volume"])
         self._build_queue_panel(self.panels["queue"])
         self._build_library_panel(self.panels["library"])
+        self._build_radio_panel(self.panels["radio"])
         self._build_settings_panel(self.panels["settings"])
 
         # Bottom Now Playing bar
@@ -220,6 +225,24 @@ class GhacTulipApp:
         self.lib_list.set_pos(12, 54)
         self.lib_list.set_size(SCREEN_W - 24, CONTENT_H - 60)
         _style_box(self.lib_list, bg=t["background"])
+
+    def _build_radio_panel(self, panel):
+        t = self.theme
+        hdr = lv.obj(panel)
+        hdr.set_pos(12, 6)
+        hdr.set_size(SCREEN_W - 24, 42)
+        _style_box(hdr, bg=t["surface"], radius=8)
+        hdr.remove_flag(lv.obj.FLAG.SCROLLABLE)
+
+        self.lbl_radio_info = _make_label(hdr, "Radio (0 stations)", 14, 11, t["foreground"], lv.font_montserrat_18, w=560)
+        _make_btn(hdr, "< Prev", 640, 5, 92, 32, t["bar_bg"], t["foreground"], lv.font_montserrat_12, cb=self._radio_prev_page, radius=6)
+        _make_btn(hdr, "Next >", 740, 5, 92, 32, t["bar_bg"], t["foreground"], lv.font_montserrat_12, cb=self._radio_next_page, radius=6)
+        _make_btn(hdr, lv.SYMBOL.REFRESH + " Refresh", 848, 5, 136, 32, t["bar_bg"], t["foreground"], lv.font_montserrat_12, cb=lambda e: self.mpd.refresh_radio_stations(), radius=6)
+
+        self.radio_list = lv.obj(panel)
+        self.radio_list.set_pos(12, 54)
+        self.radio_list.set_size(SCREEN_W - 24, CONTENT_H - 60)
+        _style_box(self.radio_list, bg=t["background"])
 
     def _make_textarea(self, parent, x, y, w, text, placeholder="", password=False):
         t = self.theme
@@ -476,6 +499,16 @@ class GhacTulipApp:
         if self.mpd.library_path:
             self.mpd.add(self.mpd.library_path)
 
+    def _radio_prev_page(self, e=None):
+        if self.radio_page > 0:
+            self.radio_page -= 1
+            self._dirty["radio"] = True
+
+    def _radio_next_page(self, e=None):
+        if (self.radio_page + 1) * PAGE_SIZE < len(self.mpd.radio_stations):
+            self.radio_page += 1
+            self._dirty["radio"] = True
+
     # ── Periodic Poll & UI Rendering ─────────────────────────────────────────
 
     def on_activate(self, screen=None):
@@ -502,6 +535,7 @@ class GhacTulipApp:
             self._dirty["player"] = False
             self._render_player()
             self._dirty["queue"] = True  # highlight active song
+            self._dirty["radio"] = True  # highlight active station
         if self._dirty["clients"]:
             self._dirty["clients"] = False
             self._render_volume()
@@ -511,6 +545,9 @@ class GhacTulipApp:
         if self._dirty["library"]:
             self._dirty["library"] = False
             self._render_library()
+        if self._dirty["radio"]:
+            self._dirty["radio"] = False
+            self._render_radio()
 
         # Smoothly tick elapsed clock while playing
         if self.mpd.player_state["state"] == "play":
@@ -547,14 +584,25 @@ class GhacTulipApp:
             self.vol_banner.set_text("SnapCast: %s" % self.snap.status_message)
             self.vol_banner.set_style_text_color(_c(t["volume_muted"]), 0)
 
+    def _current_station_name(self, song):
+        return self.mpd.station_name_for_url(song.get("file", "")) or song.get("name", "")
+
     def _render_player(self):
         t = self.theme
         ps = self.mpd.player_state
         song = ps["song"]
-        title = song["display_title"] or "Nothing playing"
-        sub_parts = [x for x in (song["artist"], song["album"]) if x]
+        station_name = self._current_station_name(song)
+        if station_name:
+            title = station_name
+            if song["title"] and song["title"] != station_name:
+                sub = song["title"]
+            else:
+                sub = song["file"]
+        else:
+            title = song["display_title"] or "Nothing playing"
+            sub = " — ".join([x for x in (song["artist"], song["album"]) if x])
         self.lbl_np_title.set_text(title)
-        self.lbl_np_sub.set_text(" — ".join(sub_parts))
+        self.lbl_np_sub.set_text(sub)
 
         if ps["state"] == "play":
             self.lbl_play.set_text(lv.SYMBOL.PAUSE)
@@ -573,7 +621,14 @@ class GhacTulipApp:
         self._update_progress(elapsed, ps["total"])
 
     def _update_progress(self, elapsed, total):
+        ps = self.mpd.player_state
+        song = ps["song"]
+        station_name = self._current_station_name(song)
         self.lbl_elapsed.set_text(proto.format_clock(elapsed))
+        if proto.is_live_stream(song, total, station_name):
+            self.lbl_total.set_text("LIVE")
+            self.progress_bar.set_value(1000 if ps["state"] == "play" else 0, lv.ANIM.OFF)
+            return
         self.lbl_total.set_text(proto.format_clock(total))
         if total > 0:
             frac = int((elapsed / total) * 1000)
@@ -800,6 +855,79 @@ class GhacTulipApp:
             )
 
             y += 58
+
+    def _render_radio(self):
+        t = self.theme
+        self.radio_list.clean()
+        stations = self.mpd.radio_stations
+        total = len(stations)
+        max_page = max(0, (total - 1) // PAGE_SIZE)
+        if self.radio_page > max_page:
+            self.radio_page = max_page
+
+        if total == 0:
+            self.lbl_radio_info.set_text("Radio (0 stations)")
+            _make_label(
+                self.radio_list,
+                "No radio stations found. Add 'radio: <Name>' playlists in ghac."
+                if self.mpd.connection_state == "connected"
+                else ("MPD: " + self.mpd.status_message),
+                12, 16, t["secondary"], lv.font_montserrat_18, w=960,
+            )
+            return
+
+        start = self.radio_page * PAGE_SIZE
+        end = min(total, start + PAGE_SIZE)
+        self.lbl_radio_info.set_text("Radio (%d-%d of %d)" % (start + 1, end, total))
+        cur_url = self.mpd.player_state["song"].get("file", "")
+
+        y = 4
+        for st in stations[start:end]:
+            pl_name = st["playlist_name"]
+            url = st["url"]
+            is_playing = bool(url) and (url == cur_url)
+
+            row = lv.obj(self.radio_list)
+            row.set_pos(0, y)
+            row.set_size(SCREEN_W - 36, 60)
+            _style_box(
+                row, bg=t["bar_bg"] if is_playing else t["surface"],
+                radius=8, border_w=2 if is_playing else 0,
+                border_c=t["accent"] if is_playing else None,
+            )
+            row.remove_flag(lv.obj.FLAG.SCROLLABLE)
+
+            main_btn = lv.button(row)
+            main_btn.set_pos(4, 4)
+            main_btn.set_size(844, 52)
+            _style_box(main_btn, bg=None, radius=6)
+            main_btn.set_style_shadow_width(0, 0)
+            main_btn.add_event_cb(
+                lambda e, p=pl_name: self.mpd.play_radio_station(p),
+                lv.EVENT.CLICKED, None,
+            )
+
+            prefix = (lv.SYMBOL.PLAY + "  ") if is_playing else ""
+            _make_label(
+                main_btn, prefix + st["name"], 10, 4,
+                t["accent"] if is_playing else t["foreground"],
+                lv.font_montserrat_18, w=820,
+            )
+            if url:
+                _make_label(main_btn, url, 10, 30, t["secondary"], lv.font_montserrat_12, w=820)
+
+            _make_btn(
+                row,
+                (lv.SYMBOL.VOLUME_MAX + " Live") if is_playing else (lv.SYMBOL.PLAY + " Play"),
+                858, 10, 118, 40,
+                t["accent"] if is_playing else t["bar_bg"],
+                t["on_accent"] if is_playing else t["foreground"],
+                lv.font_montserrat_18,
+                cb=lambda e, p=pl_name: self.mpd.play_radio_station(p),
+                radius=6,
+            )
+
+            y += 66
 
     # ── Cleanup ──────────────────────────────────────────────────────────────
 

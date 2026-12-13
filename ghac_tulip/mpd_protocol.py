@@ -6,6 +6,7 @@ and run directly on MicroPython.
 
 OK = "OK"
 GREETING_PREFIX = "OK MPD "
+RADIO_PLAYLIST_PREFIX = "radio: "
 SONG_START_KEYS = ("file",)
 LISTING_START_KEYS = ("file", "directory", "playlist")
 
@@ -117,13 +118,24 @@ def song_from(chunk):
     title = first_value(chunk, "Title", "")
     artist = first_value(chunk, "Artist", "")
     album = first_value(chunk, "Album", "")
+    name = first_value(chunk, "Name", "")
     return {
         "title": title,
         "artist": artist,
         "album": album,
+        "name": name,
         "file": file_path,
-        "display_title": title if title else basename(file_path),
+        "display_title": title if title else (name if name else basename(file_path)),
     }
+
+
+def is_live_stream(song, total, station_name=""):
+    if total and total > 0:
+        return False
+    if station_name or song.get("name"):
+        return True
+    file_path = song.get("file", "")
+    return file_path.startswith("http://") or file_path.startswith("https://")
 
 
 def format_clock(seconds):

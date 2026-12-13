@@ -56,6 +56,21 @@ class TestMpdProtocol(unittest.TestCase):
         self.assertEqual(proto.format_clock(65.9), "1:05")
         self.assertEqual(proto.format_clock(3661), "1:01:01")
 
+    def test_song_from_radio_and_is_live_stream(self):
+        pairs = [
+            ("file", "https://stream.example.com/kexp.mp3"),
+            ("Name", "KEXP 90.3 FM"),
+            ("Title", "Artist - Track"),
+        ]
+        song = proto.song_from(pairs)
+        self.assertEqual(song["name"], "KEXP 90.3 FM")
+        self.assertEqual(song["title"], "Artist - Track")
+        self.assertTrue(proto.is_live_stream(song, 0.0))
+        self.assertFalse(proto.is_live_stream(song, 180.0))
+        local_song = proto.song_from([("file", "Jazz/track.flac"), ("Title", "Track")])
+        self.assertFalse(proto.is_live_stream(local_song, 0.0))
+        self.assertTrue(proto.is_live_stream(local_song, 0.0, station_name="Custom"))
+
 
 class TestSnapcastProtocol(unittest.TestCase):
     def test_parse_server_status(self):
@@ -150,6 +165,17 @@ class _FakeMpdServer:
                     conn.sendall(b"file: Jazz/Blue.flac\nTitle: Blue in Green\nArtist: Miles Davis\nPos: 0\nOK\n")
                 elif cmd.startswith("lsinfo"):
                     conn.sendall(b"directory: Jazz\nfile: intro.mp3\nTitle: Intro\nOK\n")
+                elif cmd == "listplaylists":
+                    conn.sendall(
+                        b"playlist: radio: SomaFM\nLast-Modified: 2026-01-01T00:00:00Z\n"
+                        b"playlist: Favorites\nLast-Modified: 2026-01-01T00:00:00Z\n"
+                        b"playlist: radio: KEXP\nLast-Modified: 2026-01-01T00:00:00Z\n"
+                        b"OK\n"
+                    )
+                elif cmd == 'listplaylist "radio: KEXP"':
+                    conn.sendall(b"file: https://kexp.streamguys1.com/kexp160.aac\nOK\n")
+                elif cmd == 'listplaylist "radio: SomaFM"':
+                    conn.sendall(b"file: https://ice1.somafm.com/groovesalad-128-mp3\nOK\n")
                 else:
                     conn.sendall(b"OK\n")
         try:
@@ -256,7 +282,7 @@ class TestLoopbackClients(unittest.TestCase):
             deadline = time.time() + 2.0
             while time.time() < deadline:
                 client.poll()
-                if "library" in events and "queue" in events and "player" in events:
+                if "library" in events and "queue" in events and "player" in events and "radio" in events:
                     break
                 time.sleep(0.02)
             self.assertEqual(client.connection_state, "connected")
@@ -266,6 +292,33 @@ class TestLoopbackClients(unittest.TestCase):
             self.assertEqual(len(client.queue), 1)
             self.assertEqual(len(client.library_entries), 2)
             self.assertTrue(client.library_entries[0]["is_dir"])
+
+            # Radio stations: filtered to "radio: " prefix, sorted alphabetically, read-only
+            self.assertEqual(len(client.radio_stations), 2)
+            self.assertEqual(client.radio_stations[0]["name"], "KEXP")
+            self.assertEqual(client.radio_stations[0]["playlist_name"], "radio: KEXP")
+            self.assertEqual(client.radio_stations[0]["url"], "https://kexp.streamguys1.com/kexp160.aac")
+            self.assertEqual(client.radio_stations[1]["name"], "SomaFM")
+            self.assertEqual(
+                client.station_name_for_url("https://kexp.streamguys1.com/kexp160.aac"),
+                "KEXP",
+            )
+
+            # Playing a radio station sends clear -> load -> play 0
+            before_idx = len(srv.commands_seen)
+            client.play_radio_station("radio: KEXP")
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                client.poll()
+                if len(srv.commands_seen) >= before_idx + 3:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                srv.commands_seen[before_idx:before_idx + 3],
+                ["clear", 'load "radio: KEXP"', "play 0"],
+            )
+            self.assertFalse(hasattr(client, "add_radio_station"))
+            self.assertFalse(hasattr(client, "remove_radio_station"))
         finally:
             client.close()
             srv.close()
