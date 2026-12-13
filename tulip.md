@@ -56,3 +56,6 @@ Inspected on **2026-12-13** over USB serial from macOS.
 
 - **Avoid calling `tulip.cpu()`** on firmware `20260117-82e69df33`: it triggers a `LoadProhibited` (NULL pointer dereference, `EXCVADDR: 0x00000000`) panic on Core 1 and reboots the board.
 - **Chunk serial writes in Raw REPL:** sending large scripts in a single write over `/dev/cu.wchusbserial11310` can overflow the UART RX buffer; chunk writes (e.g., 64 bytes with a ~20 ms pause) for reliable Raw REPL execution.
+- **Use `tulip.frame_callback()` instead of `lv.timer_create()`:** creating LVGL timers from Python stalls LVGL's Core 0 input/render loop on Tulip; schedule periodic Python work via `tulip.frame_callback()` in `screen.activate_callback` (and clear it in `deactivate_callback` / `quit_callback`).
+- **LVGL 9 bindings:** flags live on `lv.obj.FLAG` (not `lv.OBJ_FLAG`), and `lv.keyboard` defaults to `lv.ALIGN.BOTTOM_MID` (use `kb.align(lv.ALIGN.BOTTOM_MID, 0, 0)` rather than `set_pos`).
+- **MicroPython `bytearray`:** does not support slice deletion (`del buf[:n]`); reassign with `buf = buf[n:]`.
